@@ -405,8 +405,10 @@
       angle += spinVel * dt * 1000;
       spinVel *= Math.pow(0.1, dt);
       if (Math.abs(spinVel) < 0.00005) spinVel = 0;
-      if (now - lastInteract > 1100) angle += dt * 0.28 * (reduce ? 0.3 : 1);
-      tilt += (0.10 - tilt) * Math.min(1, dt * 0.5);
+      if (now - lastInteract > 1100) {
+        angle += dt * 0.28 * (reduce ? 0.3 : 1);
+        tilt += (0.10 - tilt) * Math.min(1, dt * 0.5);
+      }
     }
 
     draw(dt);
@@ -645,6 +647,9 @@
   let palmX = 0.5, palmY = 0.5, handInit = false, hasHand = false, lastSeen = 0;
   let fistState = false, lastBurstAt = 0;
 
+  /* 手势灵敏度：x/y 为转动增益，maxStep 限制单帧最大转角，dead 为抖动死区 */
+  const HAND_GAIN = { x: 2.9, y: 1.25, maxStep: 0.07, dead: 0.0025 };
+
   async function createLandmarker() {
     for (let i = 0; i < MP_LIBS.length; i++) {
       try {
@@ -672,13 +677,15 @@
     const nx = palm.x, ny = palm.y;          // work 画布已镜像，可直接用
     if (!handInit) { palmX = nx; palmY = ny; handInit = true; }
 
-    const sx = palmX + (nx - palmX) * 0.5;
-    const sy = palmY + (ny - palmY) * 0.5;
+    const sx = palmX + (nx - palmX) * 0.35;
+    const sy = palmY + (ny - palmY) * 0.35;
     const dx = sx - palmX, dy = sy - palmY;
     palmX = sx; palmY = sy;
 
-    angle += dx * 7.5;
-    tilt = clamp(tilt + dy * 4.0, -0.22, 0.52);
+    const gx = Math.abs(dx) < HAND_GAIN.dead ? 0 : dx;
+    const gy = Math.abs(dy) < HAND_GAIN.dead ? 0 : dy;
+    angle += clamp(gx * HAND_GAIN.x, -HAND_GAIN.maxStep, HAND_GAIN.maxStep);
+    tilt = clamp(tilt + clamp(gy * HAND_GAIN.y, -0.018, 0.018), -0.22, 0.52);
     lastInteract = performance.now();
     hasHand = true;
     lastSeen = performance.now();
@@ -727,8 +734,10 @@
       if (!handInit) { palmX = nx; palmY = ny; handInit = true; }
       const dx = nx - palmX, dy = ny - palmY;
       palmX = nx; palmY = ny;
-      angle += dx * 7.0;
-      tilt = clamp(tilt + dy * 3.5, -0.22, 0.52);
+      const gx = Math.abs(dx) < HAND_GAIN.dead ? 0 : dx;
+      const gy = Math.abs(dy) < HAND_GAIN.dead ? 0 : dy;
+      angle += clamp(gx * 2.4, -HAND_GAIN.maxStep, HAND_GAIN.maxStep);
+      tilt = clamp(tilt + clamp(gy * 1.1, -0.016, 0.016), -0.22, 0.52);
       const area = n / (work.width * work.height / 4);
       const target = clamp(0.7 + area * 2.0, 0.6, 2.2);
       zoom += (target - zoom) * 0.06;
