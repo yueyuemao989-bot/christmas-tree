@@ -25,8 +25,10 @@
   .title p{margin:.6em 0 0;font-size:clamp(9px,1vw,12px);letter-spacing:.44em;
     text-transform:uppercase;color:rgba(198,219,255,.60)}
   .hint{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(20px + env(safe-area-inset-bottom));
-    font-size:11px;letter-spacing:.12em;color:rgba(190,210,240,.42);pointer-events:none;white-space:nowrap;
+    font-size:11px;letter-spacing:.12em;color:rgba(190,210,240,.42);pointer-events:none;
+    white-space:normal;text-align:center;line-height:1.7;max-width:74vw;
     transition:opacity .8s}
+  #camVideo{display:none}
   .hint.fade{opacity:0}
   #music{position:fixed;right:16px;bottom:calc(16px + env(safe-area-inset-bottom));width:46px;height:46px;
     border-radius:50%;border:1px solid rgba(255,220,160,.35);background:rgba(12,22,38,.55);color:#ffd9a0;
@@ -34,6 +36,18 @@
     display:grid;place-items:center;padding:0}
   #music:hover{background:rgba(26,44,70,.78);transform:translateY(-2px)}
   #music.on{box-shadow:0 0 0 1px rgba(255,200,120,.5),0 0 26px rgba(255,180,90,.38)}
+  #cam{position:fixed;left:16px;bottom:calc(16px + env(safe-area-inset-bottom));width:46px;height:46px;
+    border-radius:50%;border:1px solid rgba(160,200,255,.35);background:rgba(12,22,38,.55);color:#bfe0ff;
+    font-size:16px;line-height:1;cursor:pointer;backdrop-filter:blur(8px);transition:transform .25s,background .25s;
+    display:grid;place-items:center;padding:0}
+  #cam:hover{background:rgba(26,44,70,.78);transform:translateY(-2px)}
+  #cam.on{box-shadow:0 0 0 1px rgba(140,200,255,.55),0 0 26px rgba(90,170,255,.42)}
+  .camPanel{position:fixed;left:16px;bottom:calc(74px + env(safe-area-inset-bottom));width:134px;
+    border-radius:12px;overflow:hidden;background:rgba(6,12,22,.72);border:1px solid rgba(150,190,255,.22);
+    display:none;backdrop-filter:blur(6px)}
+  .camPanel.show{display:block}
+  .camPanel canvas{display:block;width:134px;height:100px}
+  .camPanel .bar{font-size:10px;letter-spacing:.06em;color:rgba(190,215,255,.72);padding:4px 5px;text-align:center}
   @media (prefers-reduced-motion:reduce){.title h1{filter:none}}
 </style>
 </head>
@@ -44,8 +58,20 @@
   <h1>Merry Christmas</h1>
   <p>christmas tree · v17.6</p>
 </div>
-<div class="hint" id="hint">拖动旋转 · 双指缩放 · 单击换色 · 双击爆闪</div>
+<div class="hint" id="hint">拖动 / 双指缩放 / 点击换色 / 双击爆闪<br>点左下相机按钮，挥手即可操控</div>
 <button id="music" type="button" aria-label="播放/暂停音乐">♪</button>
+<button id="cam" type="button" aria-label="开启摄像头手势控制">
+  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="2.5" y="6.8" width="19" height="12.4" rx="3.2"/>
+    <circle cx="12" cy="13" r="3.3"/>
+    <path d="M8.4 6.8l1.4-2.3h4.4l1.4 2.3"/>
+  </svg>
+</button>
+<div class="camPanel" id="camPanel">
+  <canvas id="camPreview" width="134" height="100"></canvas>
+  <div class="bar" id="camBar">摄像头手势</div>
+</div>
+<video id="camVideo" playsinline muted autoplay></video>
 
 <script>
 (() => {
@@ -593,6 +619,232 @@
       musicTimer = null;
       if (actx) { actx.close(); actx = null; }
     }
+  });
+
+  /* ---------- 摄像头手势控制 ---------- */
+  const camBtn = document.getElementById("cam");
+  const camPanel = document.getElementById("camPanel");
+  const camBar = document.getElementById("camBar");
+  const camPrev = document.getElementById("camPreview");
+  const camCtx = camPrev.getContext("2d");
+  const camVideo = document.getElementById("camVideo");
+
+  const work = document.createElement("canvas");
+  work.width = 160; work.height = 120;
+  const wctx = work.getContext("2d", { willReadFrequently: true });
+
+  const MP_LIBS = [
+    "https://unpkg.com/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs",
+    "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs"
+  ];
+  const MP_WASM = "https://unpkg.com/@mediapipe/tasks-vision@0.10.14/wasm";
+  const MP_MODEL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
+
+  let camOn = false, camStream = null, camTimer = null, lastVideoTime = -1;
+  let detector = null, detectorMode = "none";
+  let palmX = 0.5, palmY = 0.5, handInit = false, hasHand = false, lastSeen = 0;
+  let fistState = false, lastBurstAt = 0;
+
+  async function createLandmarker() {
+    for (let i = 0; i < MP_LIBS.length; i++) {
+      try {
+        const mp = await import(MP_LIBS[i]);
+        const fileset = await mp.FilesetResolver.forVisionTasks(MP_WASM);
+        const delegates = ["GPU", "CPU"];
+        for (let d = 0; d < delegates.length; d++) {
+          try {
+            return await mp.HandLandmarker.createFromOptions(fileset, {
+              baseOptions: { modelAssetPath: MP_MODEL, delegate: delegates[d] },
+              runningMode: "VIDEO",
+              numHands: 1,
+              minHandDetectionConfidence: 0.45,
+              minTrackingConfidence: 0.45
+            });
+          } catch (err) { /* 换下一个 delegate */ }
+        }
+      } catch (err) { /* 换下一个 CDN */ }
+    }
+    return null;
+  }
+
+  function applyLandmarks(lms) {
+    const palm = lms[9];
+    const nx = palm.x, ny = palm.y;          // work 画布已镜像，可直接用
+    if (!handInit) { palmX = nx; palmY = ny; handInit = true; }
+
+    const sx = palmX + (nx - palmX) * 0.5;
+    const sy = palmY + (ny - palmY) * 0.5;
+    const dx = sx - palmX, dy = sy - palmY;
+    palmX = sx; palmY = sy;
+
+    angle += dx * 7.5;
+    tilt = clamp(tilt + dy * 4.0, -0.22, 0.52);
+    lastInteract = performance.now();
+    hasHand = true;
+    lastSeen = performance.now();
+
+    /* 捏合 → 缩放 */
+    const d = Math.hypot(lms[4].x - lms[8].x, lms[4].y - lms[8].y);
+    const scale = Math.hypot(lms[0].x - lms[9].x, lms[0].y - lms[9].y) || 0.1;
+    const ratio = d / scale;
+    const target = clamp(2.35 - (ratio - 0.35) * 1.35, 0.6, 2.3);
+    zoom += (target - zoom) * 0.12;
+
+    /* 握拳 → 爆闪 */
+    let ext = 0;
+    const tips = [8, 12, 16, 20];
+    for (let i = 0; i < tips.length; i++) {
+      const tip = lms[tips[i]], pip = lms[tips[i] - 2], wrist = lms[0];
+      const dt2 = Math.hypot(tip.x - wrist.x, tip.y - wrist.y);
+      const dp2 = Math.hypot(pip.x - wrist.x, pip.y - wrist.y);
+      if (dt2 > dp2 * 1.12) ext++;
+    }
+    const fist = ext <= 1;
+    if (fist && !fistState && performance.now() - lastBurstAt > 900) {
+      spawnBurst();
+      lastBurstAt = performance.now();
+    }
+    fistState = fist;
+    camBar.textContent = fist ? "握拳 · 爆闪" : ("识别中 · " + ext + " 指");
+  }
+
+  function skinTrack() {
+    const img = wctx.getImageData(0, 0, work.width, work.height).data;
+    let sxs = 0, sys = 0, n = 0;
+    for (let y = 0; y < work.height; y += 2) {
+      for (let x = 0; x < work.width; x += 2) {
+        const i = (y * work.width + x) * 4;
+        const r = img[i], g = img[i + 1], b = img[i + 2];
+        const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+        if (r > 95 && g > 40 && b > 20 && mx - mn > 15 && r - g > 12 && r > b) {
+          sxs += x; sys += y; n++;
+        }
+      }
+    }
+    if (n > 45) {
+      const nx = (sxs / n) / work.width;
+      const ny = (sys / n) / work.height;
+      if (!handInit) { palmX = nx; palmY = ny; handInit = true; }
+      const dx = nx - palmX, dy = ny - palmY;
+      palmX = nx; palmY = ny;
+      angle += dx * 7.0;
+      tilt = clamp(tilt + dy * 3.5, -0.22, 0.52);
+      const area = n / (work.width * work.height / 4);
+      const target = clamp(0.7 + area * 2.0, 0.6, 2.2);
+      zoom += (target - zoom) * 0.06;
+      hasHand = true;
+      lastSeen = performance.now();
+      lastInteract = performance.now();
+      camBar.textContent = "肤色追踪 · 已找到手";
+    } else {
+      camBar.textContent = "肤色追踪 · 请举手";
+    }
+    if (performance.now() - lastSeen > 1200) hasHand = false;
+  }
+
+  function drawPreview() {
+    camCtx.drawImage(work, 0, 0, camPrev.width, camPrev.height);
+    if (hasHand) {
+      camCtx.beginPath();
+      camCtx.arc(palmX * camPrev.width, palmY * camPrev.height, 5, 0, 6.283);
+      camCtx.strokeStyle = "rgba(150,232,255,.95)";
+      camCtx.lineWidth = 1.6;
+      camCtx.stroke();
+    }
+  }
+
+  function camTick() {
+    if (!camOn) return;
+    if (camVideo.readyState >= 2) {
+      const t = camVideo.currentTime;
+      if (t !== lastVideoTime) {
+        lastVideoTime = t;
+        wctx.save();
+        wctx.translate(work.width, 0);
+        wctx.scale(-1, 1);
+        wctx.drawImage(camVideo, 0, 0, work.width, work.height);
+        wctx.restore();
+
+        if (detector) {
+          try {
+            const res = detector.detectForVideo(work, performance.now());
+            const lms = res && res.landmarks && res.landmarks[0];
+            if (lms && lms.length >= 21) applyLandmarks(lms);
+            else { hasHand = false; camBar.textContent = "识别中 · 请举手"; }
+          } catch (e) {
+            detector = null; detectorMode = "skin";
+            camBar.textContent = "已切到肤色追踪";
+          }
+        } else {
+          skinTrack();
+        }
+        drawPreview();
+      }
+    }
+    camTimer = setTimeout(camTick, 40);
+  }
+
+  async function startCam() {
+    camBtn.disabled = true;
+    try {
+      camStream = await navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: "user" },
+        audio: false
+      });
+    } catch (err) {
+      camPanel.classList.add("show");
+      camBar.textContent = "摄像头未授权 / 不可用";
+      camBtn.disabled = false;
+      return;
+    }
+
+    camVideo.srcObject = camStream;
+    try { await camVideo.play(); } catch (e) {}
+    camOn = true;
+    camBtn.classList.add("on");
+    camPanel.classList.add("show");
+    camBar.textContent = "正在加载手势模型…";
+    camBtn.disabled = false;
+    hideHint();
+
+    if (!detector && detectorMode !== "skin") {
+      const loaded = await Promise.race([
+        createLandmarker(),
+        new Promise(res => setTimeout(() => res(null), 12000))
+      ]);
+      if (loaded) { detector = loaded; detectorMode = "mediapipe"; }
+      else { detectorMode = "skin"; }
+    }
+
+    camBar.textContent = detector ? "手势识别中 · 举起手掌" : "肤色追踪 · 举起手掌";
+    lastVideoTime = -1;
+    handInit = false;
+    palmX = 0.5; palmY = 0.5;
+    camTick();
+  }
+
+  function stopCam() {
+    camOn = false;
+    clearTimeout(camTimer);
+    camTimer = null;
+    if (camStream) {
+      camStream.getTracks().forEach(t => t.stop());
+      camStream = null;
+    }
+    camVideo.srcObject = null;
+    camBtn.classList.remove("on");
+    camPanel.classList.remove("show");
+    hasHand = false;
+    handInit = false;
+  }
+
+  camBtn.addEventListener("click", () => {
+    if (camOn) stopCam();
+    else startCam();
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden && camOn) stopCam();
   });
 
   /* ---------- 启动 ---------- */
