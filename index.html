@@ -559,12 +559,15 @@
     ctx.globalCompositeOperation = "source-over";
   }
 
-  /* ---------- 音乐：Jingle Bells（WebAudio 合成，无外部文件） ---------- */
+  /* ---------- 音乐：铃儿响叮当 Jingle Bells（WebAudio 实时合成，无外部音频文件） ---------- */
   const NOTE = {
+    C2: 65.41, F2: 87.31, G2: 98.00,
     C4: 261.63, D4: 293.66, E4: 329.63, F4: 349.23,
     G4: 392.00, A4: 440.00, B4: 493.88,
     C5: 523.25, D5: 587.33, E5: 659.25, G5: 783.99
   };
+
+  /* 主旋律：副歌 Jingle bells, jingle bells, jingle all the way…（单位：拍） */
   const MELODY = [
     ["E4", 1], ["E4", 1], ["E4", 2],
     ["E4", 1], ["E4", 1], ["E4", 2],
@@ -572,40 +575,136 @@
     ["F4", 1], ["F4", 1], ["F4", 1.5], ["F4", 0.5], ["F4", 1], ["E4", 1], ["E4", 1], ["E4", 0.5], ["E4", 0.5],
     ["E4", 1], ["D4", 1], ["D4", 1], ["E4", 1], ["D4", 2], ["G4", 2]
   ];
+  /* 每小节低音根音：C C C G | F C G C */
+  const BASS = ["C2", "C2", "C2", "G2", "F2", "C2", "G2", "C2"];
+  const BEAT = 0.42;
+  const LOOP_BEATS = 32;
 
   let actx = null, musicTimer = null, musicOn = false;
+  let master = null, wet = null, noiseBuf = null;
 
-  function tone(freq, start, dur) {
-    const o1 = actx.createOscillator();
-    const o2 = actx.createOscillator();
+  function makeImpulse(seconds, decay) {
+    const rate = actx.sampleRate;
+    const len = Math.max(1, Math.floor(rate * seconds));
+    const buf = actx.createBuffer(2, len, rate);
+    for (let c = 0; c < 2; c++) {
+      const d = buf.getChannelData(c);
+      for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, decay);
+    }
+    return buf;
+  }
+
+  function makeNoise(seconds) {
+    const rate = actx.sampleRate;
+    const len = Math.max(1, Math.floor(rate * seconds));
+    const buf = actx.createBuffer(1, len, rate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+    return buf;
+  }
+
+  function initAudio() {
+    if (actx) return;
+    const AC = window.AudioContext || window.webkitAudioContext;
+    actx = new AC();
+    master = actx.createGain();
+    master.gain.value = 0.85;
+    const comp = actx.createDynamicsCompressor();
+    comp.threshold.value = -16;
+    comp.ratio.value = 3;
+    master.connect(comp);
+    comp.connect(actx.destination);
+
+    wet = actx.createConvolver();
+    wet.buffer = makeImpulse(1.8, 2.6);
+    const wetGain = actx.createGain();
+    wetGain.gain.value = 0.26;
+    wet.connect(wetGain);
+    wetGain.connect(comp);
+
+    noiseBuf = makeNoise(0.3);
+  }
+
+  /* 铃铛音色：FM 合成，金属泛音 + 快速衰减 */
+  function bell(freq, t, dur, vel) {
+    const car = actx.createOscillator();
+    car.type = "sine";
+    car.frequency.value = freq;
+    const mod = actx.createOscillator();
+    mod.type = "sine";
+    mod.frequency.value = freq * 2.76;
+    const modAmt = actx.createGain();
+    modAmt.gain.value = freq * 1.8;
+    mod.connect(modAmt);
+    modAmt.connect(car.frequency);
+
+    const amp = actx.createGain();
+    amp.gain.setValueAtTime(0.0001, t);
+    amp.gain.linearRampToValueAtTime(0.22 * (vel == null ? 1 : vel), t + 0.006);
+    amp.gain.exponentialRampToValueAtTime(0.0006, t + dur);
+
+    car.connect(amp);
+    amp.connect(master);
+    amp.connect(wet);
+
+    car.start(t); mod.start(t);
+    car.stop(t + dur + 0.06); mod.stop(t + dur + 0.06);
+  }
+
+  /* 雪橇铃串：噪声 + 带通，短促“沙铃” */
+  function sleighBell(t, vel) {
+    const src = actx.createBufferSource();
+    src.buffer = noiseBuf;
+    const bp = actx.createBiquadFilter();
+    bp.type = "bandpass";
+    bp.frequency.value = 5200 + Math.random() * 900;
+    bp.Q.value = 1.4;
+    const hp = actx.createBiquadFilter();
+    hp.type = "highpass";
+    hp.frequency.value = 2600;
     const g = actx.createGain();
-    o1.type = "sine";
-    o2.type = "triangle";
-    o1.frequency.value = freq;
-    o2.frequency.value = freq * 2.004;
-    g.gain.setValueAtTime(0, start);
-    g.gain.linearRampToValueAtTime(0.075, start + 0.02);
-    g.gain.exponentialRampToValueAtTime(0.0008, start + dur);
-    const g2 = actx.createGain();
-    g2.gain.value = 0.12;
-    o1.connect(g);
-    o2.connect(g2).connect(g);
-    g.connect(actx.destination);
-    o1.start(start); o1.stop(start + dur + 0.05);
-    o2.start(start); o2.stop(start + dur + 0.05);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.linearRampToValueAtTime(0.1 * vel, t + 0.004);
+    g.gain.exponentialRampToValueAtTime(0.0004, t + 0.1);
+    src.connect(bp); bp.connect(hp); hp.connect(g);
+    g.connect(master);
+    g.connect(wet);
+    src.start(t); src.stop(t + 0.14);
+  }
+
+  function bassNote(freq, t, dur) {
+    const o = actx.createOscillator();
+    o.type = "triangle";
+    o.frequency.value = freq;
+    const lp = actx.createBiquadFilter();
+    lp.type = "lowpass";
+    lp.frequency.value = 320;
+    const g = actx.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.linearRampToValueAtTime(0.2, t + 0.012);
+    g.gain.exponentialRampToValueAtTime(0.0008, t + dur);
+    o.connect(lp); lp.connect(g);
+    g.connect(master);
+    o.start(t); o.stop(t + dur + 0.04);
   }
 
   function loopMusic() {
     if (!musicOn || !actx) return;
-    const beat = 0.42;
-    let t = actx.currentTime + 0.08;
-    const begin = t;
+    const start = actx.currentTime + 0.12;
+    let b = 0;
     for (const [n, d] of MELODY) {
-      tone(NOTE[n], t, Math.max(0.12, d * beat * 0.94));
-      t += d * beat;
+      bell(NOTE[n], start + b * BEAT, Math.max(0.20, d * BEAT * 0.98), 0.95);
+      b += d;
     }
-    const total = t - begin;
-    musicTimer = setTimeout(loopMusic, (total + 0.35) * 1000);
+    for (let i = 0; i < BASS.length; i++) {
+      const t0 = start + i * 4 * BEAT;
+      bassNote(NOTE[BASS[i]], t0, BEAT * 1.7);
+      bassNote(NOTE[BASS[i]] * 1.5, t0 + 2 * BEAT, BEAT * 1.1);
+    }
+    for (let i = 0; i < LOOP_BEATS * 2; i++) {
+      sleighBell(start + i * BEAT * 0.5, i % 2 === 0 ? 0.9 : 0.45);
+    }
+    musicTimer = setTimeout(loopMusic, (LOOP_BEATS * BEAT + 0.25) * 1000);
   }
 
   musicBtn.addEventListener("click", () => {
@@ -613,13 +712,13 @@
     musicBtn.classList.toggle("on", musicOn);
     musicBtn.textContent = musicOn ? "♫" : "♪";
     if (musicOn) {
-      if (!actx) actx = new (window.AudioContext || window.webkitAudioContext)();
+      initAudio();
       if (actx.state === "suspended") actx.resume();
       loopMusic();
     } else {
       clearTimeout(musicTimer);
       musicTimer = null;
-      if (actx) { actx.close(); actx = null; }
+      if (actx) { actx.close(); actx = null; master = null; wet = null; noiseBuf = null; }
     }
   });
 
